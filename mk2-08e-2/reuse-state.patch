@@ -1,0 +1,77 @@
+--- a/whisper.cpp
++++ b/whisper.cpp
+@@ -843,6 +843,7 @@
+     whisper_kv_cache kv_pad;
+ 
+     whisper_mel mel;
++    std::vector<float> mel_padding;
+ 
+     whisper_batch batch;
+ 
+@@ -1002,6 +1003,7 @@
+ 
+ static void whisper_kv_cache_free(struct whisper_kv_cache & cache) {
+     ggml_backend_buffer_free(cache.buffer);
++    cache.buffer = nullptr;
+ }
+ 
+ static bool whisper_kv_cache_find_slot(
+@@ -3254,7 +3256,7 @@
+     int64_t stage_2_pad = frame_size / 2;
+ 
+     // Initialize a vector and copy data from C array to it.
+-    std::vector<float> samples_padded;
++    auto & samples_padded = wstate.mel_padding;
+     samples_padded.resize(n_samples + stage_1_pad + stage_2_pad * 2);
+     std::copy(samples, samples + n_samples, samples_padded.begin() + stage_2_pad);
+ 
+@@ -4415,6 +4417,39 @@
+     *encode_us = ctx->state->t_encode_us;
+     // Include single-token, batched-token and prompt decoder time.
+     *decode_us = ctx->state->t_decode_us + ctx->state->t_batchd_us + ctx->state->t_prompt_us;
++}
++
++extern "C" void mk2_reset_benchmark_state(struct whisper_state * state, int samples) {
++    state->t_sample_us = state->t_encode_us = state->t_decode_us = 0;
++    state->t_batchd_us = state->t_prompt_us = state->t_mel_us = 0;
++    state->n_sample = state->n_encode = state->n_decode = 0;
++    state->n_batchd = state->n_prompt = state->n_fail_p = state->n_fail_h = 0;
++    state->result_all.clear();
++    state->prompt_past0.clear();
++    state->prompt_past1.clear();
++    state->embd_conv = state->embd_enc = nullptr;
++    state->lang_id = 0;
++    whisper_kv_cache_clear(state->kv_self);
++    whisper_kv_cache_clear(state->kv_cross);
++    whisper_kv_cache_clear(state->kv_pad);
++    state->kv_self.n = state->kv_cross.n = state->kv_pad.n = 0;
++
++    const auto padded = samples + 30 * WHISPER_SAMPLE_RATE + WHISPER_N_FFT;
++    state->mel_padding.reserve(padded);
++}
++
++extern "C" size_t mk2_sched_arena_bytes(ggml_backend_sched_t sched);
++extern "C" void mk2_benchmark_buffer_sizes(struct whisper_state * state, size_t * bytes) {
++    whisper_sched * scheds[] = { &state->sched_conv, &state->sched_encode, &state->sched_cross, &state->sched_decode };
++    for (size_t i = 0; i < 4; ++i) {
++        bytes[i] = whisper_sched_size(*scheds[i]);
++        bytes[4+i] = mk2_sched_arena_bytes(scheds[i]->sched);
++    }
++    bytes[8]  = ggml_backend_buffer_get_size(state->kv_self.buffer);
++    bytes[9]  = ggml_backend_buffer_get_size(state->kv_cross.buffer);
++    bytes[10] = ggml_backend_buffer_get_size(state->kv_pad.buffer);
++    bytes[11] = state->mel_padding.capacity()*sizeof(float);
++    bytes[12] = state->mel.data.capacity()*sizeof(float);
+ }
+ 
+ extern "C" void mk2_measure_state_timings(struct whisper_state * state, int64_t * encode_us, int64_t * decode_us) {
+@@ -7352,8 +7387,7 @@
+                                 ctx->model.hparams.n_text_layer,
+                                 GGML_PAD(ctx->model.hparams.n_text_ctx, 256)*factor)) {
+                         WHISPER_LOG_ERROR("%s: whisper_kv_cache_init() failed for self-attention cache\n", __func__);
+-                        whisper_free_state(state);
+-                        return -7;
++                        return -7; // The caller owns the state even on failure.
+                     }
+ 
+                     state->kv_self_n_dec = n_decoders_cur;

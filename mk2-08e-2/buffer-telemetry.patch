@@ -1,0 +1,13 @@
+--- a/ggml-backend.cpp
++++ b/ggml-backend.cpp
+@@ -2278,6 +2278,10 @@
+     return sched;
+ }
+ 
++extern "C" size_t mk2_sched_arena_bytes(ggml_backend_sched_t sched) {
++    return sched ? sched->context_buffer_size : 0;
++}
++
+ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+     if (sched == NULL) {
+         return;
