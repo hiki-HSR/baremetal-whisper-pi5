@@ -1,0 +1,14 @@
+--- a/lib/multicore.cpp
++++ b/lib/multicore.cpp
+@@ -295,11 +295,7 @@
+ #endif
+ 	EnableIRQs ();
+ 
+-	CLogger::Get ()->Write (FromMultiCore, LogDebug, "CPU core %u started", nCore);
+-
+ 	s_pThis->Run (nCore);
+-
+-	CLogger::Get ()->Write (FromMultiCore, LogDebug, "CPU core %u will halt now", nCore);
+ }
+ 
+ void main_secondary (void)

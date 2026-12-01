@@ -1,0 +1,39 @@
+--- a/ggml-cpu/ggml-cpu.c
++++ b/ggml-cpu/ggml-cpu.c
+@@ -3079,6 +3079,11 @@
+ }
+ 
+ 
++// MK2-08D records successful, executed node/type combinations on Core 0.
++extern bool mk2_baseline_core0(void);
++extern void mk2_baseline_graph(void);
++extern void mk2_baseline_node(const struct ggml_tensor *node, bool fused);
++
+ // Try to fuse the current node with subsequent nodes for better performance.
+ // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
+ static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
+@@ -3161,9 +3166,13 @@
+         // Try fused ops, fall back to normal compute
+         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+         if (n_fused > 0) {
++            for (int i = 0; i <= n_fused; ++i) {
++                mk2_baseline_node(cgraph->nodes[node_n + i], true);
++            }
+             node_n += n_fused;
+         } else {
+             ggml_compute_forward(&params, node);
++            mk2_baseline_node(node, false);
+         }
+ 
+         if (state->ith == 0 && cplan->abort_callback &&
+@@ -3408,6 +3417,10 @@
+ }
+ 
+ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
++    if (!cplan || cplan->n_threads != 1 || cplan->threadpool || !mk2_baseline_core0()) {
++        return GGML_STATUS_FAILED;
++    }
++    mk2_baseline_graph();
+     ggml_cpu_init();
+ 
+     GGML_ASSERT(cplan);

@@ -1,0 +1,10 @@
+run_id,expected_cores,boot_csv,output_txt
+r01,1,captures/r01/ERUN.CSV,captures/r01/ECORE.TXT
+r02,2,captures/r02/ERUN.CSV,captures/r02/ECORE.TXT
+r03,4,captures/r03/ERUN.CSV,captures/r03/ECORE.TXT
+r04,2,captures/r04/ERUN.CSV,captures/r04/ECORE.TXT
+r05,4,captures/r05/ERUN.CSV,captures/r05/ECORE.TXT
+r06,1,captures/r06/ERUN.CSV,captures/r06/ECORE.TXT
+r07,4,captures/r07/ERUN.CSV,captures/r07/ECORE.TXT
+r08,1,captures/r08/ERUN.CSV,captures/r08/ECORE.TXT
+r09,2,captures/r09/ERUN.CSV,captures/r09/ECORE.TXT

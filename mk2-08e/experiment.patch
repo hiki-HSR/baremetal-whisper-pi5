@@ -1,0 +1,345 @@
+--- a/Makefile
++++ b/Makefile
+@@ -8,7 +8,7 @@
+ 
+ LIBS := $(GGML_OUT)/libwhisper-4core.a $(subst $(CIRCLE_STDLIB_INSTALL_DIR)/lib/libcirclenewlib.a,$(MK2_GLUE),$(CIRCLE_STDLIB_LIBS))
+ INCLUDE += -I$(GGML_OUT)/include -I$(GGML_OUT)/../whisper/include -I$(MK2_STDLIB_ROOT)/include
+-CPPFLAGS += -std=c++17
++CPPFLAGS += -std=c++17 -DMK2_DIAGNOSTIC=$(MK2_DIAGNOSTIC)
+ LDFLAGS += $(addprefix --wrap=,__errno malloc calloc realloc free memalign aligned_alloc posix_memalign __cxa_allocate_exception __cxa_guard_acquire)
+ 
+ -include $(DEPS)
+--- a/build.sh
++++ b/build.sh
+@@ -16,7 +16,7 @@
+ tar -C "$source_circle" --exclude='*.o' --exclude='*.a' --exclude='*.d' \
+     --exclude='*.img' --exclude='*.elf' --exclude='*.lst' --exclude='*.map' \
+     -cf - Rules.mk circle.ld include addon lib | tar -C "$circle" -xf -
+-patch --batch --fuzz=0 -d "$circle" -p1 < "$project/../mk2-08b/quiet-secondary.patch"
++patch --batch --fuzz=0 -d "$circle" -p1 < "$MK2_SAMPLE_ROOT/mk2-08b/quiet-secondary.patch"
+ cat > "$circle/Config.mk" <<'CONFIG'
+ include $(MK2_STDLIB_ROOT)/Config.mk
+ 
+@@ -38,7 +38,7 @@
+ for library in lib/sched lib/input lib/usb lib/fs lib/net addon/fatfs addon/SDCard addon/qemu; do
+     make -C "$circle/$library" -j "${JOBS:-4}" "${common[@]}"
+ done
+-make -C "$out/glue" -f "$project/../mk2-08b/glue.mk" -j "${JOBS:-4}" "${common[@]}" libcirclenewlib.a
++make -C "$out/glue" -f "$MK2_SAMPLE_ROOT/mk2-08b/glue.mk" -j "${JOBS:-4}" "${common[@]}" libcirclenewlib.a
+ wait "$ggml_pid"
+ trap - EXIT
+ make -C "$out/kernel" "${common[@]}" "MK2_GLUE=$out/glue/libcirclenewlib.a" "GGML_OUT=$out/ggml" all
+@@ -63,7 +63,7 @@
+ for symbol in '_start_secondary' 'main_secondary' 'CMultiCoreSupport::Initialize()' 'CMultiCoreSupport::EntrySecondary()'; do
+     rg -F " $symbol" "$out/symbols.txt"
+ done
+-for symbol in whisper_full whisper_print_timings ggml_graph_compute mk2_worker_compute mk2_barrier_check __wrap___errno; do
++for symbol in whisper_full whisper_print_timings ggml_graph_compute mk2_worker_compute ggml_barrier __wrap___errno; do
+     rg -F " $symbol" "$out/symbols.txt"
+ done
+ aarch64-none-elf-readelf -l "$elf" > "$out/program-headers.txt"
+@@ -71,5 +71,15 @@
+     echo "Unexpected dynamic program interpreter" >&2
+     exit 1
+ fi
++if [[ "$MK2_DIAGNOSTIC" == 1 ]]; then
++    rg -F " T mk2_barrier_check" "$out/symbols.txt"
++fi
+ wc -c "$image"
+ sha256sum "$image"
++{
++    printf 'profile=%s\n' "$MK2_DIAGNOSTIC"
++    aarch64-none-elf-g++ -dumpfullversion
++    printf 'ggml_and_whisper_flags=-O3 -mcpu=cortex-a76 -mlittle-endian -DNDEBUG\n'
++    printf 'circle_target=RASPPI=5 AARCH=64 STDLIB_SUPPORT=4 ARM_ALLOW_MULTI_CORE=1\n'
++    sha256sum "$image"
++} > "$out/manifest.txt"
+--- a/build-ggml.sh
++++ b/build-ggml.sh
+@@ -12,6 +12,7 @@
+ mkdir -p "$out"
+ git -C "$checkout" archive "$revision" ggml | tar -xf - -C "$out" --strip-components=1
+ patch --batch --fuzz=0 -d "$out/src" -p1 < "$project/ggml-4core.patch"
++patch --batch --fuzz=0 -d "$out/src" -p1 < "$MK2_EXPERIMENT_ROOT/ggml-measurement.patch"
+ touch "$out/src/ggml-version.h"
+ base="$stdlib/install/aarch64-none-circle"
+ gcc_inc=$(aarch64-none-elf-gcc -print-file-name=include)
+@@ -21,6 +22,7 @@
+     -DAARCH=64 -DRASPPI=5 -DSTDLIB_SUPPORT=4 -D__circle__=510101
+     -DARM_ALLOW_MULTI_CORE -D_GNU_SOURCE -D_POSIX_C_SOURCE=200809L -D_POSIX_THREADS=200809L
+     -D_POSIX_TIMERS=1 -D_POSIX_MONOTONIC_CLOCK=200112L
++    "-DMK2_DIAGNOSTIC=$MK2_DIAGNOSTIC"
+     -DNDEBUG '-DGGML_VERSION="v1.9.5-332-g664c62f7"' "-DGGML_COMMIT=\"$revision\""
+     -isystem "$base-libc++/include" -isystem "$base-libc++/include/c++/v1"
+     -isystem "$base-libc++-threading/include" -isystem "$gcc_inc" -isystem "$base/include"
+@@ -42,13 +44,14 @@
+     ggml-cpu/{ggml-cpu.c,ggml-cpu.cpp,binary-ops.cpp,unary-ops.cpp,ops.cpp,vec.cpp,traits.cpp,quants.c,repack.cpp,hbm.cpp,arch/arm/quants.c,arch/arm/repack.cpp,amx/amx.cpp,amx/mmq.cpp,tiled/tiled.cpp,tiled/tiled-kernel.cpp}; do
+     compile "$input"
+ done
+-aarch64-none-elf-gcc "${common[@]}" -std=c11 -c "$project/../ggml-build/circle-memory.c" -o "$out/circle-memory.o"
++aarch64-none-elf-gcc "${common[@]}" -std=c11 -c "$MK2_SAMPLE_ROOT/ggml-build/circle-memory.c" -o "$out/circle-memory.o"
+ for compat in circle-pthread ggml-backend-reg-circle; do
+-    aarch64-none-elf-g++ "${common[@]}" -std=c++17 -c "$project/../ggml-build/$compat.cpp" -o "$out/$compat.o"
++    aarch64-none-elf-g++ "${common[@]}" -std=c++17 -c "$MK2_SAMPLE_ROOT/ggml-build/$compat.cpp" -o "$out/$compat.o"
+ done
+ whisper="$3/whisper"
+ mkdir -p "$whisper"
+ git -C "$checkout" archive "$revision" src include | tar -xf - -C "$whisper"
++patch --batch --fuzz=0 -d "$whisper/src" -p1 < "$MK2_EXPERIMENT_ROOT/whisper-timings.patch"
+ echo "Whisper compile src/whisper.cpp"
+ aarch64-none-elf-g++ "${common[@]}" -std=c++17 '-DWHISPER_VERSION="v1.9.5-332-g664c62f7"' \
+     -I "$whisper/include" -c "$whisper/src/whisper.cpp" -o "$whisper/whisper.o"
+--- a/kernel.cpp
++++ b/kernel.cpp
+@@ -25,13 +25,15 @@
+ #include <memory>
+ #include <vector>
+ 
++extern "C" void mk2_measure_timings(whisper_context *, int64_t *, int64_t *);
++
+ static_assert(STDLIB_SUPPORT == 4 && AARCH == 64 && RASPPI == 5 && CORES == 4);
+ static_assert(__atomic_always_lock_free(sizeof(unsigned), nullptr));
+ 
+ namespace
+ {
+-constexpr const char *OutputPath = "USB:/D4CORE.TXT";
+-constexpr const char *AuditPath = "USB:/D4OPS.TXT";
++constexpr const char *OutputPath = "USB:/ECORE.TXT";
++constexpr const char *AuditPath = "USB:/ECORES.LOG";
+ constexpr const char *StablePath = "USB:/result.txt";
+ 
+ uint64_t Counter()
+@@ -72,6 +74,7 @@
+ Operation operations[512]{};
+ unsigned operationCount{};
+ unsigned graphCount{};
++unsigned selectedCores{};
+ bool auditOverflow{};
+ 
+ void WriteAudit(std::ostream &stream)
+@@ -109,7 +112,7 @@
+     std::ifstream current(OutputPath, std::ios::binary);
+     if (!current)
+     {
+-        std::cout << "[FAIL] Cannot read back D4CORE.TXT" << std::endl;
++        std::cout << "[FAIL] Cannot read back ECORE.TXT" << std::endl;
+         return false;
+     }
+ 
+@@ -139,6 +142,11 @@
+     }
+ }
+ } // namespace
++
++extern "C" unsigned mk2_experiment_cores()
++{
++    return selectedCores;
++}
+ 
+ extern "C" bool mk2_baseline_core0()
+ {
+@@ -226,10 +234,22 @@
+ CStdlibApp::TShutdownMode CKernel::Run(void)
+ {
+     std::cout << std::endl;
+-    std::cout << "=== MK2-08D-4 WHISPER 4-CORE ==="
+-              << std::endl;
+-
+-    std::cout << "GGML max cores: 4 (HW=0/1/2/3)" << std::endl;
++    std::cout << "=== MK2-08E WHISPER ==="
++              << std::endl;
++
++    {
++        std::ifstream config("USB:/ECORES.TXT");
++        char extra;
++        if (!(config >> selectedCores) ||
++            (selectedCores != 1 && selectedCores != 2 && selectedCores != 4) ||
++            (config >> extra) || config.bad())
++        {
++            std::cout << "[FAIL] ECORES.TXT must contain 1, 2 or 4" << std::endl;
++            return ShutdownHalt;
++        }
++    }
++    std::cout << "Requested ggml cores: " << selectedCores
++              << " diagnostic=" << MK2_DIAGNOSTIC << std::endl;
+ 
+     // 1. Audio file
+     const char *audio_path = "USB:/AUDIO.PCM";
+@@ -348,7 +368,9 @@
+                                     static_cast<int>(audio.size()));
+     const uint64_t timer_end = Counter();
+     const bool stopped = workers.Stop();
++#if MK2_DIAGNOSTIC
+     workers.WriteStats(std::cout);
++#endif
+ 
+     if (timer_freq > 0 && timer_end >= timer_start) {
+         const uint64_t elapsed_us =
+@@ -367,6 +389,8 @@
+               << std::endl;
+     whisper_print_timings(ctx.get());
+     std::cout << "CPU graphs: " << graphCount << std::endl;
++    bool completeAudit = true;
++#if MK2_DIAGNOSTIC
+     std::ofstream audit(AuditPath, std::ios::binary | std::ios::trunc);
+     if (audit)
+     {
+@@ -378,13 +402,19 @@
+     if (!audit || auditOverflow)
+         std::cout << "[WARN] Operation audit incomplete" << std::endl;
+ 
++    completeAudit = audit && !auditOverflow;
++#endif
+     if (result != 0) {
+         std::cout << "[FAIL] Whisper inference: "
+                   << result << std::endl;
+         return ShutdownHalt;
+     }
+ 
+-    if (!stopped || !workers.AllWorked() || graphCount == 0) {
++    if (!stopped || graphCount == 0
++#if MK2_DIAGNOSTIC
++        || !workers.Worked(selectedCores)
++#endif
++    ) {
+         std::cout << "[FAIL] Core participation or worker shutdown" << std::endl;
+         return ShutdownHalt;
+     }
+@@ -420,18 +450,36 @@
+     }
+ 
+     if (!result_file.is_open()) {
+-        std::cout << "[FAIL] Cannot create D4CORE.TXT" << std::endl;
++        std::cout << "[FAIL] Cannot create ECORE.TXT" << std::endl;
+         return ShutdownHalt;
+     }
+     result_file.close();
+     if (!result_file) {
+-        std::cout << "[FAIL] D4CORE.TXT write or close failed" << std::endl;
++        std::cout << "[FAIL] ECORE.TXT write or close failed" << std::endl;
+         return ShutdownHalt;
+     }
+ 
+     const bool sameText = CompareStableText();
+-    const bool completeAudit = audit && !auditOverflow;
+-    std::cout << (sameText && completeAudit ? "=== MK2-08D-4 STT FINISHED ==="
+-                                           : "=== MK2-08D-4 VERIFICATION INCOMPLETE ===") << std::endl;
++    int64_t encoderUs = 0;
++    int64_t decoderUs = 0;
++    mk2_measure_timings(ctx.get(), &encoderUs, &decoderUs);
++    const uint64_t modelUs = (modelEnd - modelStart) * 1000000ULL / frequency;
++    const uint64_t inferenceUs = (timer_end - timer_start) * 1000000ULL / frequency;
++    std::ofstream measurement("USB:/ERUN.CSV", std::ios::binary | std::ios::trunc);
++    bool savedMeasurement = false;
++    if (measurement)
++    {
++        measurement << "profile,cores,model_us,inference_us,encoder_us,decoder_us,audio_samples,text_equal\n"
++                    << (MK2_DIAGNOSTIC ? "diagnostic" : "performance") << ',' << selectedCores << ','
++                    << modelUs << ',' << inferenceUs << ',' << encoderUs << ',' << decoderUs
++                    << ',' << audio.size() << ',' << sameText << '\n';
++        measurement.close();
++        savedMeasurement = static_cast<bool>(measurement);
++    }
++    if (!savedMeasurement)
++        std::cout << "[FAIL] ERUN.CSV could not be saved" << std::endl;
++    completeAudit = completeAudit && savedMeasurement;
++    std::cout << (sameText && completeAudit ? "=== MK2-08E STT FINISHED ==="
++                                           : "=== MK2-08E VERIFICATION INCOMPLETE ===") << std::endl;
+     return ShutdownHalt;
+ }
+--- a/workers.cpp
++++ b/workers.cpp
+@@ -37,6 +37,8 @@
+     uint64_t nodes{};
+     uint64_t chunks{};
+     uint64_t phases{};
++    unsigned lastCommand{};
++    unsigned lastDone{};
+ };
+ 
+ Slot slots[CORES];
+@@ -217,16 +219,25 @@
+         const Totals &total = totals[core];
+         stream << "Core " << core << " HW=" << (core == 0 ? HardwareCore() : Load(slots[core].ready) - 1) << " graphs=" << total.graphs
+                << " node visits=" << total.nodes << " matmul chunks=" << total.chunks
+-               << " barrier phases=" << total.phases << '\n';
++               << " barrier phases=" << total.phases
++               << " last_command=" << total.lastCommand << " last_done=" << total.lastDone << '\n';
+     }
+     stream << "Synchronization errors: " << syncErrors << '\n';
+ }
+ 
+-bool CPhysicalWorkers::AllWorked()
+-{
+-    for (const auto &total : totals)
+-        if (!total.chunks)
++bool CPhysicalWorkers::Worked(unsigned cores)
++{
++    for (unsigned core = 0; core < CORES; ++core)
++    {
++        const auto &total = totals[core];
++        if (core < cores)
++        {
++            if (!total.chunks || !total.graphs || !total.lastDone || total.lastCommand != total.lastDone)
++                return false;
++        }
++        else if (total.graphs || total.chunks)
+             return false;
++    }
+     return !syncErrors;
+ }
+ 
+@@ -234,6 +245,7 @@
+ {
+     if (++generation == StopCommand)
+         Fault("generation exhausted", generation);
++#if MK2_DIAGNOSTIC
+     for (unsigned core = 0; core < cores; ++core)
+     {
+         Slot &slot = slots[core];
+@@ -242,6 +254,7 @@
+         slot.nodes = 0;
+         slot.chunks = 0;
+     }
++#endif
+     for (unsigned core = 1; core < cores; ++core)
+         Publish(slots[core].command, generation);
+ }
+@@ -251,12 +264,16 @@
+     for (unsigned core = 1; core < cores; ++core)
+         if (!WaitFor(slots[core].done, generation, WorkerTimeout))
+             Fault("worker completion timeout (target core)", core);
++#if MK2_DIAGNOSTIC
+     bool valid = true;
+     for (unsigned core = 0; core < cores; ++core)
+     {
+         const Slot &slot = slots[core];
+         Totals &total = totals[core];
+         ++total.graphs;
++        total.lastCommand = core == 0 ? generation : Load(slot.command);
++        total.lastDone = core == 0 ? generation : Load(slot.done);
++        valid = valid && total.lastCommand == generation && total.lastDone == generation;
+         total.nodes += slot.nodes;
+         total.chunks += slot.chunks;
+         total.phases += slot.phases;
+@@ -268,6 +285,11 @@
+         CLogger::Get()->Write("08d-4", LogError, "Graph %u completion counters mismatch", generation);
+     }
+     return valid;
++#endif
++#if !MK2_DIAGNOSTIC
++    (void) phases;
++    return true;
++#endif
+ }
+ 
+ extern "C" void mk2_enter_node(unsigned core, int node)
+--- a/workers.h
++++ b/workers.h
+@@ -19,5 +19,5 @@
+     bool Verify() const;
+     bool Stop() const;
+     static void WriteStats(std::ostream &stream);
+-    static bool AllWorked();
++    static bool Worked(unsigned cores);
+ };

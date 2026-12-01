@@ -1,0 +1,313 @@
+--- a/ggml-cpu/ggml-cpu.c
++++ b/ggml-cpu/ggml-cpu.c
+@@ -1,3 +1,4 @@
++#include "bridge.h"
+ #define _CRT_SECURE_NO_DEPRECATE // Disables "unsafe" warnings on Windows
+ #define _USE_MATH_DEFINES // For M_PI on MSVC
+ 
+@@ -525,6 +526,13 @@
+     int ith;
+ };
+ 
++static struct ggml_threadpool mk2_pool;
++static struct ggml_compute_state mk2_workers[2];
++
++#if defined(GGML_USE_CPU_REPACK) || defined(GGML_USE_CPU_KLEIDIAI) || defined(GGML_USE_OPENMP) || defined(GGML_USE_LLAMAFILE)
++#error MK2-08D-3 requires the audited CPU kernel configuration
++#endif
++
+ // Helpers for polling loops
+ #if defined(__aarch64__) && ( defined(__clang__) || defined(__GNUC__) )
+ static inline void ggml_thread_cpu_relax(void) {
+@@ -593,11 +601,18 @@
+ #else
+     int n_passed = atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed);
+ 
++    if (tp == &mk2_pool) {
++        mk2_barrier_arrive(n_passed);
++    }
++
+     // enter barrier (full seq-cst fence)
+     int n_barrier = atomic_fetch_add_explicit(&tp->n_barrier, 1, memory_order_seq_cst);
+ 
+     if (n_barrier == (n_threads - 1)) {
+         // last thread
++        if (tp == &mk2_pool) {
++            mk2_barrier_check(n_passed);
++        }
+         atomic_store_explicit(&tp->n_barrier, 0, memory_order_relaxed);
+ 
+         // exit barrier (full seq-cst fence)
+@@ -606,7 +621,12 @@
+     }
+ 
+     // wait for other threads
++    uint64_t wait_start = 0;
++    unsigned spins = 0;
+     while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed) {
++        if (tp == &mk2_pool && (++spins & 255u) == 0) {
++            mk2_barrier_wait(n_passed, atomic_load_explicit(&tp->n_barrier, memory_order_relaxed), &wait_start);
++        }
+         ggml_thread_cpu_relax();
+     }
+ 
+@@ -1202,6 +1222,10 @@
+         return;
+     }
+ 
++    if (params->threadpool == &mk2_pool) {
++        mk2_note_chunk(params->ith);
++    }
++
+     const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+     const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+ 
+@@ -1759,7 +1783,7 @@
+     }
+ 
+     // extra_buffer op?
+-    if (ggml_cpu_extra_compute_forward(params, tensor)) {
++    if (params->threadpool != &mk2_pool && ggml_cpu_extra_compute_forward(params, tensor)) {
+         return;
+     }
+ 
+@@ -3079,6 +3103,10 @@
+ }
+ 
+ 
++extern bool mk2_baseline_core0(void);
++extern void mk2_baseline_graph(void);
++extern void mk2_baseline_node(const struct ggml_tensor *node, bool fused);
++
+ // Try to fuse the current node with subsequent nodes for better performance.
+ // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
+ static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
+@@ -3157,13 +3185,25 @@
+             continue;
+         }
+ 
++        if (tp == &mk2_pool) {
++            mk2_enter_node(state->ith, node_n);
++        }
++
+         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
+         // Try fused ops, fall back to normal compute
+         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+         if (n_fused > 0) {
++            if (state->ith == 0) {
++                for (int i = 0; i <= n_fused; ++i) {
++                    mk2_baseline_node(cgraph->nodes[node_n + i], true);
++                }
++            }
+             node_n += n_fused;
+         } else {
+             ggml_compute_forward(&params, node);
++            if (state->ith == 0) {
++                mk2_baseline_node(node, false);
++            }
+         }
+ 
+         if (state->ith == 0 && cplan->abort_callback &&
+@@ -3407,81 +3447,86 @@
+     return ggml_threadpool_new_impl(tpp, NULL, NULL);
+ }
+ 
++static bool mk2_supported_graph(const struct ggml_cgraph * graph) {
++    for (int i = 0; i < graph->n_nodes; ++i) {
++        const struct ggml_tensor * node = graph->nodes[i];
++        if (ggml_op_is_empty(node->op) || !(node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
++            continue;
++        }
++        switch (node->op) {
++            case GGML_OP_DUP: case GGML_OP_ADD: case GGML_OP_MUL:
++            case GGML_OP_CONCAT: case GGML_OP_NORM: case GGML_OP_MUL_MAT:
++            case GGML_OP_SCALE: case GGML_OP_CPY: case GGML_OP_CONT:
++            case GGML_OP_GET_ROWS: case GGML_OP_SOFT_MAX: case GGML_OP_IM2COL:
++            case GGML_OP_FLASH_ATTN_EXT:
++                break;
++            case GGML_OP_UNARY:
++                if (ggml_get_unary_op(node) == GGML_UNARY_OP_GELU) {
++                    break;
++                }
++                GGML_LOG_ERROR("MK2: unsupported unary node %d (%s)\n", i, ggml_get_name(node));
++                return false;
++            default:
++                GGML_LOG_ERROR("MK2: unsupported node %d (%s)\n", i, ggml_op_name(node->op));
++                return false;
++        }
++        if (node->type != GGML_TYPE_F32 && node->type != GGML_TYPE_F16 && node->type != GGML_TYPE_I32) {
++            GGML_LOG_ERROR("MK2: unsupported node %d output type %s\n", i, ggml_type_name(node->type));
++            return false;
++        }
++        for (int j = 0; j < GGML_MAX_SRC; ++j) {
++            if (node->src[j] && node->src[j]->type != GGML_TYPE_F32 &&
++                node->src[j]->type != GGML_TYPE_F16 && node->src[j]->type != GGML_TYPE_I32) {
++                GGML_LOG_ERROR("MK2: unsupported node %d input %d type %s\n", i, j, ggml_type_name(node->src[j]->type));
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++void mk2_worker_compute(unsigned core) {
++    ggml_graph_compute_thread(&mk2_workers[core]);
++}
++
+ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
++    if (!mk2_baseline_core0() || !cgraph || !cplan || mk2_pool.cgraph ||
++        cplan->threadpool || cplan->n_threads < 1 || cplan->n_threads > 2 ||
++        (cplan->work_size && !cplan->work_data) || !mk2_supported_graph(cgraph)) {
++        return GGML_STATUS_FAILED;
++    }
+     ggml_cpu_init();
+-
+-    GGML_ASSERT(cplan);
+-    GGML_ASSERT(cplan->n_threads > 0);
+-    GGML_ASSERT(cplan->work_size == 0 || cplan->work_data != NULL);
+-
+-    int n_threads                               = cplan->n_threads;
+-    struct ggml_threadpool * threadpool = cplan->threadpool;
+-
+-    bool disposable_threadpool = false;
+-
+-    if (threadpool == NULL) {
+-        //GGML_PRINT_DEBUG("Threadpool is not specified. Will create a disposable threadpool : n_threads %d\n", n_threads);
+-        disposable_threadpool = true;
+-
+-        struct ggml_threadpool_params ttp = ggml_threadpool_params_default(n_threads);
+-        threadpool = ggml_threadpool_new_impl(&ttp, cgraph, cplan);
+-    } else {
+-        // Reset some of the parameters that need resetting
+-        // No worker threads should be accessing the parameters below at this stage
+-        threadpool->cgraph           = cgraph;
+-        threadpool->cplan            = cplan;
+-        threadpool->current_chunk    = 0;
+-        threadpool->abort            = -1;
+-        threadpool->ec               = GGML_STATUS_SUCCESS;
+-    }
+-
+-#ifdef GGML_USE_OPENMP
+-    if (n_threads > 1) {
+-        #pragma omp parallel num_threads(n_threads)
+-        {
+-            #pragma omp single
+-            {
+-                // update the number of threads from the actual number of threads that we got from OpenMP
+-                n_threads = omp_get_num_threads();
+-                atomic_store_explicit(&threadpool->n_graph, n_threads, memory_order_relaxed);
+-            }
+-
+-            // Apply thread CPU mask and priority
+-            int ith = omp_get_thread_num();
+-
+-            ggml_thread_apply_priority(threadpool->prio);
+-            if (ggml_thread_cpumask_is_valid(threadpool->workers[ith].cpumask)) {
+-                ggml_thread_apply_affinity(threadpool->workers[ith].cpumask);
+-            }
+-            ggml_graph_compute_thread(&threadpool->workers[ith]);
+-        }
+-    } else {
+-        atomic_store_explicit(&threadpool->n_graph, 1, memory_order_relaxed);
+-        ggml_graph_compute_thread(&threadpool->workers[0]);
+-    }
+-#else
+-    if (n_threads > threadpool->n_threads) {
+-        GGML_LOG_WARN("cplan requested more threads (%d) than available (%d)\n", n_threads, threadpool->n_threads);
+-        n_threads = threadpool->n_threads;
+-    }
+-
+-    // Kick all threads to start the new graph
+-    ggml_graph_compute_kickoff(threadpool, n_threads);
+-
+-    // This is a work thread too
+-    ggml_graph_compute_thread(&threadpool->workers[0]);
+-#endif
+-
+-    // don't leave affinity set on the main thread
+-    clear_numa_thread_affinity();
+-
+-    enum ggml_status ret = threadpool->ec;
+-
+-    if (disposable_threadpool) {
+-        ggml_threadpool_free(threadpool);
+-    }
+-
+-    return ret;
++    mk2_baseline_graph();
++
++    const unsigned cores = cplan->n_threads;
++    mk2_pool.cgraph = cgraph;
++    mk2_pool.cplan = cplan;
++    mk2_pool.workers = mk2_workers;
++    mk2_pool.n_threads = cores;
++    mk2_pool.ec = GGML_STATUS_SUCCESS;
++    atomic_store_explicit(&mk2_pool.abort, -1, memory_order_relaxed);
++    atomic_store_explicit(&mk2_pool.current_chunk, 0, memory_order_relaxed);
++    atomic_store_explicit(&mk2_pool.n_barrier, 0, memory_order_relaxed);
++    atomic_store_explicit(&mk2_pool.n_barrier_passed, 0, memory_order_relaxed);
++    const unsigned previous = (unsigned) atomic_load_explicit(&mk2_pool.n_graph, memory_order_relaxed);
++    const unsigned generation = ((previous >> GGML_THREADPOOL_N_THREADS_BITS) + 1u) & 0x7fffu;
++    atomic_store_explicit(&mk2_pool.n_graph, (generation << GGML_THREADPOOL_N_THREADS_BITS) | cores, memory_order_release);
++    for (unsigned i = 0; i < cores; ++i) {
++        mk2_workers[i].threadpool = &mk2_pool;
++        mk2_workers[i].ith = i;
++        mk2_workers[i].last_graph = generation;
++    }
++
++    mk2_start_graph(cores);
++    mk2_worker_compute(0);
++    const unsigned phases = atomic_load_explicit(&mk2_pool.n_barrier_passed, memory_order_relaxed);
++    const bool joined = mk2_join_graph(cores, phases);
++    const enum ggml_status status = joined &&
++        atomic_load_explicit(&mk2_pool.n_barrier, memory_order_relaxed) == 0
++        ? mk2_pool.ec : GGML_STATUS_FAILED;
++    mk2_pool.cgraph = NULL;
++    mk2_pool.cplan = NULL;
++    return status;
+ }
+ 
+ enum ggml_status ggml_graph_compute_with_ctx(struct ggml_context * ctx, struct ggml_cgraph * cgraph, int n_threads) {
+--- a/ggml.c
++++ b/ggml.c
+@@ -1,3 +1,4 @@
++#include "bridge.h"
+ #define _CRT_SECURE_NO_DEPRECATE // Disables "unsafe" warnings on Windows
+ #define _USE_MATH_DEFINES // For M_PI on MSVC
+ 
+@@ -251,6 +252,7 @@
+ }
+ 
+ void ggml_abort(const char * file, int line, const char * fmt, ...) {
++    mk2_worker_abort(file, line);
+     fflush(stdout);
+ 
+     char message[2048];
+@@ -306,5 +308,6 @@
+ 
+ void ggml_log_internal(enum ggml_log_level level, const char * format, ...) {
++    mk2_worker_runtime("ggml logging");
+     va_list args;
+     va_start(args, format);
+     ggml_log_internal_v(level, format, args);
+--- a/ggml-cpu/ggml-cpu.cpp
++++ b/ggml-cpu/ggml-cpu.cpp
+@@ -223,7 +223,7 @@
+         return NULL;
+     }
+ 
+-    ctx->n_threads           = GGML_DEFAULT_N_THREADS;
++    ctx->n_threads           = 2;
+     ctx->threadpool          = NULL;
+     ctx->work_data           = NULL;
+     ctx->work_size           = 0;
+@@ -254,7 +254,8 @@
+     GGML_ASSERT(ggml_backend_is_cpu(backend_cpu));
+ 
+     struct ggml_backend_cpu_context * ctx = (struct ggml_backend_cpu_context *)backend_cpu->context;
+-    ctx->n_threads = n_threads;
++    GGML_UNUSED(n_threads);
++    ctx->n_threads = 2;
+ }
+ 
+ void ggml_backend_cpu_set_threadpool(ggml_backend_t backend_cpu, ggml_threadpool_t threadpool) {

@@ -1,0 +1,15 @@
+--- a/whisper.cpp
++++ b/whisper.cpp
+@@ -4411,6 +4411,12 @@
+     return timings;
+ }
+ 
++extern "C" void mk2_measure_timings(struct whisper_context * ctx, int64_t * encode_us, int64_t * decode_us) {
++    *encode_us = ctx->state->t_encode_us;
++    // Include single-token, batched-token and prompt decoder time.
++    *decode_us = ctx->state->t_decode_us + ctx->state->t_batchd_us + ctx->state->t_prompt_us;
++}
++
+ void whisper_print_timings(struct whisper_context * ctx) {
+     const int64_t t_end_us = ggml_time_us();
+ 

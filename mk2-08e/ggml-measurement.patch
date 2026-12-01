@@ -1,0 +1,99 @@
+--- a/ggml-cpu/ggml-cpu.c
++++ b/ggml-cpu/ggml-cpu.c
+@@ -601,18 +601,22 @@
+ #else
+     int n_passed = atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed);
+ 
++#if MK2_DIAGNOSTIC
+     if (tp == &mk2_pool) {
+         mk2_barrier_arrive(n_passed);
+     }
+ 
++#endif
+     // enter barrier (full seq-cst fence)
+     int n_barrier = atomic_fetch_add_explicit(&tp->n_barrier, 1, memory_order_seq_cst);
+ 
+     if (n_barrier == (n_threads - 1)) {
+         // last thread
++#if MK2_DIAGNOSTIC
+         if (tp == &mk2_pool) {
+             mk2_barrier_check(n_passed, n_threads);
+         }
++#endif
+         atomic_store_explicit(&tp->n_barrier, 0, memory_order_relaxed);
+ 
+         // exit barrier (full seq-cst fence)
+@@ -1222,10 +1226,12 @@
+         return;
+     }
+ 
++#if MK2_DIAGNOSTIC
+     if (params->threadpool == &mk2_pool) {
+         mk2_note_chunk(params->ith);
+     }
+ 
++#endif
+     const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+     const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+ 
+@@ -3185,25 +3191,31 @@
+             continue;
+         }
+ 
++#if MK2_DIAGNOSTIC
+         if (tp == &mk2_pool) {
+             mk2_enter_node(state->ith, node_n);
+         }
+ 
++#endif
+         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
+         // Try fused ops, fall back to normal compute
+         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+         if (n_fused > 0) {
++#if MK2_DIAGNOSTIC
+             if (state->ith == 0) {
+                 for (int i = 0; i <= n_fused; ++i) {
+                     mk2_baseline_node(cgraph->nodes[node_n + i], true);
+                 }
+             }
++#endif
+             node_n += n_fused;
+         } else {
+             ggml_compute_forward(&params, node);
++#if MK2_DIAGNOSTIC
+             if (state->ith == 0) {
+                 mk2_baseline_node(node, false);
+             }
++#endif
+         }
+ 
+         if (state->ith == 0 && cplan->abort_callback &&
+--- a/ggml-cpu/ggml-cpu.cpp
++++ b/ggml-cpu/ggml-cpu.cpp
+@@ -36,6 +36,8 @@
+ #    include <sys/sysctl.h>
+ #    include <sys/types.h>
+ #endif
++
++extern "C" unsigned mk2_experiment_cores();
+ 
+ // ggml-backend interface
+ 
+@@ -223,7 +225,7 @@
+         return NULL;
+     }
+ 
+-    ctx->n_threads           = 4;
++    ctx->n_threads           = mk2_experiment_cores();
+     ctx->threadpool          = NULL;
+     ctx->work_data           = NULL;
+     ctx->work_size           = 0;
+@@ -255,7 +257,7 @@
+ 
+     struct ggml_backend_cpu_context * ctx = (struct ggml_backend_cpu_context *)backend_cpu->context;
+     GGML_UNUSED(n_threads);
+-    ctx->n_threads = 4;
++    ctx->n_threads = mk2_experiment_cores();
+ }
+ 
+ void ggml_backend_cpu_set_threadpool(ggml_backend_t backend_cpu, ggml_threadpool_t threadpool) {

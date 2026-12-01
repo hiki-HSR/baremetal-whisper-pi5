@@ -32,3 +32,17 @@ Makefile.before*
 # Keep compatibility source files
 !ggml-build/*.c
 !ggml-build/*.cpp
+
+# Local MK2 experiment products and USB captures
+/ggml-build/ggml-version.h
+/ggml-build/unresolved-symbols.txt
+/ggml-build/test-atomic*.c
+/build-ggml-cpu.sh*.backup*
+/build-ggml-cpu.sh.mk2-*-backup
+/whisper-build/
+*.BIN.*
+D[124]CORE.TXT
+D[124]OPS.TXT
+ECORE.TXT
+ECORES.LOG
+ERUN.CSV
