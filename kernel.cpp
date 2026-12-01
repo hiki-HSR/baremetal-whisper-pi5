@@ -15,6 +15,13 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 //
 #include "kernel.h"
+
+// MK2-06B: Circle cooperative scheduler bridge
+extern "C" void ggml_circle_cooperative_yield(void)
+{
+    CScheduler::Get()->Yield();
+}
+
 #include <cstdint>
 #include "../../../whisper.cpp/include/whisper.h"
 #include "../../../whisper.cpp/ggml/include/ggml-backend.h"
@@ -182,7 +189,7 @@ CStdlibApp::TShutdownMode CKernel::Run(void)
 
     params.language = "ko";
     params.translate = false;
-    params.n_threads = 1;
+    params.n_threads = 2;
     params.no_timestamps = true;
     params.print_progress = false;
     params.print_realtime = false;

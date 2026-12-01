@@ -38,7 +38,7 @@ aarch64-none-elf-gcc \
   -include stdint.h \
   -include "$HOME/toolchains/arm-gnu-toolchain-15.2.rel1-x86_64-aarch64-none-elf/lib/gcc/aarch64-none-elf/15.2.1/include/stdatomic.h" \
   "${COMMON[@]}" \
-  -c "$ROOT/src/ggml-cpu/ggml-cpu.c" \
+  -c "$OUT/ggml-cpu-circle.c" \
   -o "$OUT/ggml-cpu-c.o"
 
 echo "=== ggml-cpu.cpp ==="

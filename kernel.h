@@ -18,6 +18,7 @@
 #define _kernel_h
 
 #include <circle_stdlib_app.h>
+#include <circle/sched/scheduler.h>
 
 class CKernel : public CStdlibAppStdio
 {
@@ -26,6 +27,9 @@ public:
 
 	bool Initialize (void) override;
 	TShutdownMode Run (void);
+
+private:
+        CScheduler m_Scheduler;
 };
 
 #endif
