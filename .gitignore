@@ -51,3 +51,14 @@ ERUN.CSV
 /.mk2-deps/
 /mk3/out/
 /mk3/__pycache__/
+
+# Python bytecode and virtual environments
+__pycache__/
+*.py[cod]
+/.venv/
+
+# Local model weights and split downloads
+*.gguf
+*.GGUF
+*.gguf.part[0-9]*
+*.GGUF.part[0-9]*
