@@ -142,7 +142,7 @@ CStdlibApp::TShutdownMode CKernel::Run()
     }
     const auto loadUs = elapsedUs(Counter() - loadStart);
     auto params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
-    params.language = "ko";
+    params.language = "ja";
     params.n_threads = 1; // ggml uses selectedCores. Whisper mel stays on core 0.
     params.vad = false;
     params.no_timestamps = true;
