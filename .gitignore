@@ -46,3 +46,8 @@ D[124]OPS.TXT
 ECORE.TXT
 ECORES.LOG
 ERUN.CSV
+
+# Local MK2 dependency checkout
+/.mk2-deps/
+/mk3/out/
+/mk3/__pycache__/
